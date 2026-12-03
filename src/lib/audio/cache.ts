@@ -1,17 +1,21 @@
 // Result cache: re-dropped files skip decode + DSP entirely.
-// Identity is a sampled content hash (first/mid/last 256 KB + byte size),
-// so renames and re-exports hit while different audio never collides.
+// Identity is a digest of the COMPLETE file content (plus byte size): a
+// sampled hash let two files that differ outside the sampled regions share a
+// key, and a hit then showed one file's measurements under another's name
+// and playback URL. The digest is computed chunk by chunk, so a multi-GB WAV
+// on the streaming path is never held in memory at once. Renames still hit.
 // objectUrls are per-session and never persisted.
 import type { Analysis } from "./types";
 
-/** Bump whenever detection constants OR the stored shape change. */
-export const DSP_VERSION = 9;
+/** Bump whenever detection constants OR the stored shape OR the key scheme change. */
+export const DSP_VERSION = 10;
 
 const DB_NAME = "spectra-analyses";
 const STORE = "analyses";
 const SAVED_AT_INDEX = "by-savedAt";
 const MAX_ENTRIES = 50;
-const SAMPLE = 256 * 1024;
+/** Bytes per hashed chunk: bounds memory while hashing very large files. */
+export const HASH_CHUNK = 4 * 1024 * 1024;
 
 type StoredEntry = {
   key: string;
@@ -24,51 +28,71 @@ function hex(bytes: ArrayBuffer): string {
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** FNV-1a 32-bit — weak, but only ever used when crypto.subtle is absent. */
-function fnv1a(bytes: Uint8Array): string {
-  let h = 0x811c9dc5;
+/** FNV-1a 32-bit, continued from `h`. Only used when crypto.subtle is absent. */
+function fnv1a(bytes: Uint8Array, h = 0x811c9dc5): number {
   for (let i = 0; i < bytes.length; i++) {
     h ^= bytes[i]!;
     h = Math.imul(h, 0x01000193) >>> 0;
   }
-  return h.toString(16).padStart(8, "0");
+  return h;
 }
 
-export async function cacheKeyForFile(file: File): Promise<string | null> {
+/**
+ * Full-content key. With WebCrypto each chunk gets its own SHA-256 and the
+ * key is the SHA-256 of the size plus the ordered chunk digests (a two-level
+ * hash tree, so collisions need a SHA-256 collision). Without WebCrypto
+ * (insecure contexts) two differently seeded FNV-1a passes cover every byte,
+ * which is not collision-resistant, so that key also carries the name and
+ * modification time.
+ */
+export async function cacheKeyForFile(
+  file: Blob & { name?: string; lastModified?: number },
+  signal?: AbortSignal,
+): Promise<string | null> {
   try {
     const size = file.size;
-    const slices: Blob[] = [file.slice(0, SAMPLE)];
-    if (size > SAMPLE * 2) {
-      const mid = Math.max(0, Math.floor(size / 2 - SAMPLE / 2));
-      slices.push(file.slice(mid, mid + SAMPLE));
-    }
-    if (size > SAMPLE) {
-      slices.push(file.slice(Math.max(0, size - SAMPLE), size));
-    }
-    const parts: Uint8Array[] = [];
-    for (const s of slices) {
-      parts.push(new Uint8Array(await s.arrayBuffer()));
-    }
+    const subtle = typeof crypto?.subtle?.digest === "function" ? crypto.subtle : null;
+    const digests: Uint8Array[] = [];
+    let h1 = 0x811c9dc5;
+    let h2 = (0x01000193 ^ 0x9e3779b9) >>> 0;
+    let start = 0;
+    do {
+      // Hashing a large file takes a while: honour cancellation per chunk
+      // (rethrown below, unlike other failures, which only skip the cache).
+      if (signal?.aborted) throw new CacheHashAborted();
+      const chunk = new Uint8Array(await file.slice(start, start + HASH_CHUNK).arrayBuffer());
+      if (subtle) {
+        digests.push(new Uint8Array(await subtle.digest("SHA-256", chunk)));
+      } else {
+        h1 = fnv1a(chunk, h1);
+        h2 = fnv1a(chunk, h2);
+      }
+      start += HASH_CHUNK;
+    } while (start < size);
     const sizeBytes = new TextEncoder().encode(`:${size}:`);
-    const total = parts.reduce((n, p) => n + p.length, 0) + sizeBytes.length;
-    const joined = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) {
-      joined.set(p, off);
-      off += p.length;
+    if (!subtle) {
+      const tag = new TextEncoder().encode(
+        `${file.name ?? ""}\u0000${file.lastModified ?? 0}\u0000`,
+      );
+      const tail = (n: number) => n.toString(16).padStart(8, "0");
+      return `v${DSP_VERSION}:w:${tail(fnv1a(tag))}:${tail(fnv1a(sizeBytes, h1))}${tail(h2)}`;
     }
-    joined.set(sizeBytes, off);
-    // Insecure contexts (LAN testing, hardened browsers) expose no
-    // crypto.subtle; falling back to null would silently disable the
-    // identical-file tie, so degrade to a sampled FNV key instead.
-    if (typeof crypto?.subtle?.digest !== "function") {
-      const tag = new TextEncoder().encode(`${file.name}\u0000${file.lastModified}\u0000`);
-      return `v${DSP_VERSION}:w:${fnv1a(tag)}:${fnv1a(joined)}`;
-    }
-    const digest = await crypto.subtle.digest("SHA-256", joined.buffer as ArrayBuffer);
+    const joined = new Uint8Array(sizeBytes.length + digests.length * 32);
+    joined.set(sizeBytes, 0);
+    digests.forEach((d, i) => joined.set(d, sizeBytes.length + i * 32));
+    const digest = await subtle.digest("SHA-256", joined);
     return `v${DSP_VERSION}:${hex(digest)}`;
-  } catch {
+  } catch (err) {
+    if (err instanceof CacheHashAborted) throw err;
     return null;
+  }
+}
+
+/** Thrown when the abort signal fires mid-hash; callers map it to their cancellation. */
+export class CacheHashAborted extends Error {
+  constructor() {
+    super("Cache hashing cancelled.");
+    this.name = "CacheHashAborted";
   }
 }
 

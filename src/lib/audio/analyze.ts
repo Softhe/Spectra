@@ -1,9 +1,15 @@
 import { fft, hann } from "./fft";
 import { codingKind, isLosslessCodec } from "./format";
 import { sniffContainer } from "./sniff";
-import { cacheGet, cacheKeyForFile, cachePut } from "./cache";
+import { CacheHashAborted, cacheGet, cacheKeyForFile, cachePut } from "./cache";
 import { runDspParallel } from "./dsp-client";
 import {
+  CONTENT_MIN_CORRELATION,
+  CONTENT_MISMATCH_DB,
+  contentChunksDb,
+  contentDeviationDb,
+  contentPatternCorrelation,
+  type ContentChunks,
   ENVELOPE_BLOCK_SEC,
   envelopeFromTaps,
   songMatchOf,
@@ -86,13 +92,13 @@ async function mixDownWithStats(
   // Isolated lossy-decoder overshoots (1–3 samples) never form runs, so the
   // codec stops being punished for its own reconstruction overshoot.
   // `run` carries across chunk boundaries by construction.
+  // Peak, clipping and RMS are measured on the channels themselves (the
+  // mono mix can hide a clipped channel, and out-of-phase content cancels
+  // in it); the materialized mix only feeds region picking and the envelope.
   let run = 0;
   let clipRun = 0;
-  const tally = (v: number, i: number) => {
-    if (materialize) mono[i] = v;
-    const a = v < 0 ? -v : v;
+  const tally = (a: number) => {
     if (a > peak) peak = a;
-    sumSq += v * v;
     if (a >= 0.999) {
       run++;
     } else {
@@ -105,7 +111,12 @@ async function mixDownWithStats(
     const data = buffer.getChannelData(0);
     for (let s = 0; s < n; s += CHUNK) {
       const end = Math.min(n, s + CHUNK);
-      for (let i = s; i < end; i++) tally(data[i]!, i);
+      for (let i = s; i < end; i++) {
+        const v = data[i]!;
+        if (materialize) mono[i] = v;
+        sumSq += v * v;
+        tally(v < 0 ? -v : v);
+      }
       if (end < n) {
         await yieldToMain();
         throwIfAborted(signal);
@@ -119,8 +130,16 @@ async function mixDownWithStats(
       const end = Math.min(n, s + CHUNK);
       for (let i = s; i < end; i++) {
         let v = 0;
-        for (let c = 0; c < channels.length; c++) v += channels[c]![i]!;
-        tally(v * scale, i);
+        let a = 0;
+        for (let c = 0; c < channels.length; c++) {
+          const x = channels[c]![i]!;
+          v += x;
+          sumSq += x * x * scale;
+          const ax = x < 0 ? -x : x;
+          if (ax > a) a = ax;
+        }
+        if (materialize) mono[i] = v * scale;
+        tally(a);
       }
       if (end < n) {
         await yieldToMain();
@@ -356,40 +375,65 @@ export function excerptRegion(length: number, sampleRate: number): Region {
   return { start, end: start + samples };
 }
 
+/**
+ * Per-frame power spectra. With `side` ((L−R)/2, same layout as `samples`,
+ * which then holds (L+R)/2), each bin is |M|² + |S|² — the mean of the left
+ * and right channel powers. Content that is out of phase between the
+ * channels cancels in the mid signal alone, so measuring the mid only could
+ * hide treble a stereo copy really carries. Without `side` (mono sources, or
+ * dual-mono where it is all zeros) the numbers are unchanged.
+ */
 export async function stftPower(
   samples: Float32Array,
   start: number,
   end: number,
   onProgress?: (p: number) => void,
   signal?: AbortSignal,
+  side?: Float32Array,
 ): Promise<{ magDb: Float32Array[]; frames: number; frameRmsDb: Float32Array }> {
   const real = new Float32Array(FFT_SIZE);
   const imag = new Float32Array(FFT_SIZE);
+  const sReal = side ? new Float32Array(FFT_SIZE) : null;
+  const sImag = side ? new Float32Array(FFT_SIZE) : null;
   const nBins = FFT_SIZE / 2;
+  const norm = 1 / (windowSumSq || 1);
   const magDb: Float32Array[] = [];
   const rmsList: number[] = [];
   const usable = Math.max(0, end - start - FFT_SIZE);
   const hops = Math.max(1, Math.floor(usable / HOP) + 1);
   let hopIndex = 0;
 
-  for (let pos = start; pos + FFT_SIZE <= end; pos += HOP) {
+  // One frame at `pos`, `n` samples (zero-padded past n).
+  const frameAt = (pos: number, n: number) => {
     real.fill(0);
     imag.fill(0);
+    sReal?.fill(0);
+    sImag?.fill(0);
     let sumSq = 0;
-    for (let i = 0; i < FFT_SIZE; i++) {
+    for (let i = 0; i < n; i++) {
       const v = samples[pos + i]! * hannWindow[i]!;
       real[i] = v;
       sumSq += v * v;
+      if (side) {
+        const w = side[pos + i]! * hannWindow[i]!;
+        sReal![i] = w;
+        sumSq += w * w;
+      }
     }
     rmsList.push(10 * Math.log10(sumSq / FFT_SIZE + EPS));
     fft(real, imag, false);
+    if (side) fft(sReal!, sImag!, false);
     const frame = new Float32Array(nBins);
-    const norm = 1 / (windowSumSq || 1);
     for (let k = 0; k < nBins; k++) {
-      const p = (real[k]! * real[k]! + imag[k]! * imag[k]!) * norm;
-      frame[k] = 10 * Math.log10(p + EPS);
+      let p = real[k]! * real[k]! + imag[k]! * imag[k]!;
+      if (side) p += sReal![k]! * sReal![k]! + sImag![k]! * sImag![k]!;
+      frame[k] = 10 * Math.log10(p * norm + EPS);
     }
     magDb.push(frame);
+  };
+
+  for (let pos = start; pos + FFT_SIZE <= end; pos += HOP) {
+    frameAt(pos, FFT_SIZE);
     hopIndex++;
     if (hopIndex % 24 === 0) {
       onProgress?.(hopIndex / hops);
@@ -398,27 +442,8 @@ export async function stftPower(
     }
   }
 
-  if (magDb.length === 0) {
-    // File shorter than FFT window. zero-pad once.
-    real.fill(0);
-    imag.fill(0);
-    const n = Math.min(FFT_SIZE, end - start);
-    let sumSq = 0;
-    for (let i = 0; i < n; i++) {
-      const v = samples[start + i]! * hannWindow[i]!;
-      real[i] = v;
-      sumSq += v * v;
-    }
-    rmsList.push(10 * Math.log10(sumSq / FFT_SIZE + EPS));
-    fft(real, imag, false);
-    const frame = new Float32Array(nBins);
-    const norm = 1 / (windowSumSq || 1);
-    for (let k = 0; k < nBins; k++) {
-      const p = (real[k]! * real[k]! + imag[k]! * imag[k]!) * norm;
-      frame[k] = 10 * Math.log10(p + EPS);
-    }
-    magDb.push(frame);
-  }
+  // File shorter than FFT window: zero-pad once.
+  if (magDb.length === 0) frameAt(start, Math.min(FFT_SIZE, end - start));
 
   return { magDb, frames: magDb.length, frameRmsDb: Float32Array.from(rmsList) };
 }
@@ -529,12 +554,17 @@ function occupancyCurve(
   }
 
   // Absolute quiet-floor (dBFS): the per-frame threshold below is RELATIVE
-  // (midPeak − 44), so a digital-silence or DC-offset file — every frame's
-  // mid-band peak ≈ the EPS floor — passes that test in every bin and reads
-  // full-band occupancy 1.0 ("lossless", score 100). Frames this quiet are
-  // fade / silence / offset noise with no occupancy signal; they stop
-  // counting toward the denominator as well.
+  // (midPeak − 44), so a digital-silence or DC-offset file — every frame
+  // near the EPS floor — passes that test in every bin and reads full-band
+  // occupancy 1.0 ("lossless", score 100). Frames whose LOUDEST bin (above
+  // the DC leakage bins) is this quiet are fade / silence / offset noise with
+  // no occupancy signal; they stop counting toward the denominator as well.
+  // The whole frame decides, not the mid band alone: sparse music that is
+  // loud below 600 Hz and near-empty in the mid band is not silence (gating
+  // on the mid band graded a lossless reference of such material
+  // "telephone"; corpus check same-class-48k quiet-48k-ref ~ quiet-ref).
   const QUIET_FLOOR_DB = -75;
+  const audibleLo = Math.max(1, Math.round(40 / binHz));
   let silentFrames = 0;
 
   for (let i = 0; i < frames.length; i++) {
@@ -544,7 +574,11 @@ function occupancyCurve(
     for (let k = midLo; k <= midHi; k++) {
       if (f[k]! > midPeak) midPeak = f[k]!;
     }
-    if (midPeak < QUIET_FLOOR_DB) {
+    let framePeak = midPeak;
+    for (let k = audibleLo; k < nBins; k++) {
+      if (f[k]! > framePeak) framePeak = f[k]!;
+    }
+    if (framePeak < QUIET_FLOOR_DB) {
       silentFrames++;
       continue;
     }
@@ -574,6 +608,8 @@ export type DspOptions = {
    * source band edge to sourceRate / 2. Ignored unless rateConfirmed is false.
    */
   sourceRate?: number | null;
+  /** Also return chunk-by-band content levels (refinement's recording check). */
+  contentChunks?: boolean;
 };
 
 // Widest 10→90% transition still read as a source band edge (occupancy /
@@ -1107,6 +1143,8 @@ export type DspResult = {
   sourceLimited: boolean;
   hfOccupancy: number;
   hfSlope: number;
+  /** Present when DspOptions.contentChunks asked for it. */
+  content?: ContentChunks;
 };
 
 /**
@@ -1122,12 +1160,16 @@ export async function runDsp(
   spans?: DspSpans,
   signal?: AbortSignal,
   options?: DspOptions,
+  /** (L−R)/2 in the same layout as `mono` (then (L+R)/2); see stftPower. */
+  side?: Float32Array,
 ): Promise<DspResult> {
   throwIfAborted(signal);
+  if (side && side.length !== mono.length) side = undefined;
   const regions = spans?.regions ?? pickRegions(mono, sampleRate);
 
   const allFrames: Float32Array[] = [];
   const allRmsDb: number[] = [];
+  const regionFrames: number[] = [];
   for (let i = 0; i < regions.length; i++) {
     const region = regions[i]!;
     const { magDb, frameRmsDb } = await stftPower(
@@ -1138,8 +1180,10 @@ export async function runDsp(
         onProgress?.("Spectrum", 0.3 + (0.4 * (i + p)) / regions.length);
       },
       signal,
+      side,
     );
     allFrames.push(...magDb);
+    regionFrames.push(magDb.length);
     for (let k = 0; k < frameRmsDb.length; k++) allRmsDb.push(frameRmsDb[k]!);
   }
 
@@ -1151,6 +1195,7 @@ export async function runDsp(
     excerpt.end,
     (p) => onProgress?.("Spectrogram", 0.74 + 0.2 * p),
     signal,
+    side,
   );
   const nBins = FFT_SIZE / 2;
   const frameRms = Float32Array.from(allRmsDb);
@@ -1199,7 +1244,37 @@ export async function runDsp(
     sourceLimited: cutoff.sourceLimited,
     hfOccupancy: hfOcc,
     hfSlope: cutoff.hfSlope,
+    ...(options?.contentChunks
+      ? {
+          content: contentChunksDb(
+            allFrames,
+            regionFrames,
+            sampleRate / FFT_SIZE,
+            HOP / sampleRate,
+          ),
+        }
+      : {}),
   };
+}
+
+/** Sustained-clip tally: runs of ≥16 samples at ≥0.999, carried across calls. */
+class ClipCounter {
+  run = 0;
+  clipped = 0;
+  measured = 0;
+  push(a: number) {
+    this.measured++;
+    if (a >= 0.999) this.run++;
+    else this.flush();
+  }
+  flush() {
+    if (this.run >= 16) this.clipped += this.run;
+    this.run = 0;
+  }
+  fraction() {
+    this.flush();
+    return this.clipped / Math.max(1, this.measured);
+  }
 }
 
 /**
@@ -1207,21 +1282,30 @@ export async function runDsp(
  * concatenated mono buffer with local spans, exactly the layout runDsp's Lite
  * path consumes. The excerpt's true wall-clock position travels through
  * `excerptStartSec` so the spectrogram axis lands on real song positions.
+ * Two-channel sources also yield `side` ((L−R)/2, same layout; see
+ * stftPower), and `clipFraction` is measured over the analysis windows on
+ * the original channels: one channel clipping while the other is quiet never
+ * reaches full scale in the mix.
  */
 export async function sliceMono(
   source: SliceSource,
   regions: Region[],
   excerpt?: Region,
   signal?: AbortSignal,
-): Promise<{ mono: Float32Array; spans: DspSpans }> {
+): Promise<{ mono: Float32Array; side?: Float32Array; spans: DspSpans; clipFraction: number }> {
   const parts: Float32Array[] = [];
+  const sideParts: Float32Array[] = [];
+  const stereo = source.numberOfChannels === 2;
+  const clip = new ClipCounter();
   const localRegions: Region[] = [];
   let off = 0;
   for (let i = 0; i < regions.length; i++) {
-    const slice = await mixSlice(source, regions[i]!, signal);
-    localRegions.push({ start: off, end: off + slice.length });
-    parts.push(slice);
-    off += slice.length;
+    const slice = await mixSlice(source, regions[i]!, signal, clip);
+    localRegions.push({ start: off, end: off + slice.mid.length });
+    parts.push(slice.mid);
+    if (slice.side) sideParts.push(slice.side);
+    off += slice.mid.length;
+    clip.flush();
     await yieldToMain();
     throwIfAborted(signal);
   }
@@ -1230,37 +1314,60 @@ export async function sliceMono(
   let localExcerpt = localRegions[0] ?? { start: 0, end: 0 };
   if (excerpt) {
     const em = await mixSlice(source, excerpt, signal);
-    localExcerpt = { start: off, end: off + em.length };
-    parts.push(em);
-    off += em.length;
+    localExcerpt = { start: off, end: off + em.mid.length };
+    parts.push(em.mid);
+    if (em.side) sideParts.push(em.side);
+    off += em.mid.length;
   }
   const mono = concatFloat32(parts);
   sanitizeMonoSlice(mono);
-  return { mono, spans: { regions: localRegions, excerpt: localExcerpt } };
+  let side: Float32Array | undefined;
+  if (stereo && sideParts.length === parts.length) {
+    side = concatFloat32(sideParts);
+    sanitizeMonoSlice(side);
+  }
+  return {
+    mono,
+    side,
+    spans: { regions: localRegions, excerpt: localExcerpt },
+    clipFraction: clip.fraction(),
+  };
 }
 
 async function mixSlice(
   source: SliceSource,
   r: Region,
   signal?: AbortSignal,
-): Promise<Float32Array> {
+  clip?: ClipCounter,
+): Promise<{ mid: Float32Array; side?: Float32Array }> {
   throwIfAborted(signal);
   const channels = await source.sliceChannels(r.start, r.end);
   const len = Math.min(...channels.map((c) => c.length));
-  if (len <= 0) return new Float32Array(0);
+  if (len <= 0) return { mid: new Float32Array(0) };
+  const finite = (v: number) => (Number.isFinite(v) ? v : 0);
   if (channels.length === 1) {
     const out = new Float32Array(len);
     out.set(channels[0]!.subarray(0, len));
-    return out;
+    if (clip) for (let i = 0; i < len; i++) clip.push(Math.abs(finite(out[i]!)));
+    return { mid: out };
   }
   const out = new Float32Array(len);
+  const side = channels.length === 2 ? new Float32Array(len) : undefined;
   const scale = 1 / channels.length;
   for (let i = 0; i < len; i++) {
     let v = 0;
-    for (let c = 0; c < channels.length; c++) v += channels[c]![i]!;
+    let peak = 0;
+    for (let c = 0; c < channels.length; c++) {
+      const x = channels[c]![i]!;
+      v += x;
+      const a = Math.abs(finite(x));
+      if (a > peak) peak = a;
+    }
     out[i] = v * scale;
+    if (side) side[i] = 0.5 * (channels[0]![i]! - channels[1]![i]!);
+    clip?.push(peak);
   }
-  return out;
+  return { mid: out, side };
 }
 
 export type SourceStats = {
@@ -1310,15 +1417,21 @@ export async function scanSourceStats(
     const channels = await source.sliceChannels(s, end);
     const len = Math.max(0, end - s);
     for (let i = 0; i < len; i++) {
+      // Peak, clipping and RMS on the channels themselves: a mix can hide a
+      // clipped channel, and out-of-phase content cancels in it. The mix
+      // (v) still drives the envelope, which only needs timing.
       let v = 0;
+      let a = 0;
       for (let c = 0; c < channels.length; c++) {
         const sample = channels[c]![i]!;
-        v += Number.isFinite(sample) ? sample : 0;
+        const x = Number.isFinite(sample) ? sample : 0;
+        v += x;
+        sumSq += x * x * scale;
+        const ax = x < 0 ? -x : x;
+        if (ax > a) a = ax;
       }
       v *= scale;
-      const a = v < 0 ? -v : v;
       if (a > peak) peak = a;
-      sumSq += v * v;
       if (a >= 0.999) run++;
       else {
         if (run >= 16) clipRun += run;
@@ -1390,7 +1503,6 @@ export async function scanExcerpt(
   onProgress?.("Reading", 0.05);
   const wav = await wavMetaFromBlob(blob).catch(() => null);
   const startSec = Math.max(0, seekSec);
-  const sanitize = (mono: Float32Array) => sanitizeMonoSlice(mono);
 
   if (wav) {
     // Bounded path: no full decode. the exact PCM frames are read from disk.
@@ -1405,22 +1517,14 @@ export async function scanExcerpt(
       ),
     );
     const end = Math.min(wav.frameCount, start + Math.floor(span * wav.sampleRate));
-    const channels = await source.sliceChannels(start, end);
-    const len = Math.min(...channels.map((c) => c.length));
-    const mono = new Float32Array(Math.max(0, len));
-    const scale = 1 / Math.max(1, channels.length);
-    for (let i = 0; i < mono.length; i++) {
-      let v = 0;
-      for (let c = 0; c < channels.length; c++) v += channels[c]![i]!;
-      mono[i] = v * scale;
-    }
-    sanitize(mono);
+    const { mono, side } = await sliceMono(source, [{ start, end }], undefined, signal);
     const { magDb } = await stftPower(
       mono,
       0,
       mono.length,
       (p) => onProgress?.("Scanning", 0.3 + 0.6 * p),
       signal,
+      side,
     );
     onProgress?.("Done", 1);
     return resampleFramesToDisplay(
@@ -1449,16 +1553,7 @@ export async function scanExcerpt(
   );
   const end = Math.min(buffer.length, start + Math.floor(durSec * buffer.sampleRate));
   if (end - start < 256) throw new Error("That position is past the end of the file.");
-  const channels: Float32Array[] = [];
-  for (let c = 0; c < buffer.numberOfChannels; c++) channels.push(buffer.getChannelData(c));
-  const scale = 1 / Math.max(1, channels.length);
-  const mono = new Float32Array(end - start);
-  for (let i = 0; i < mono.length; i++) {
-    let v = 0;
-    for (let c = 0; c < channels.length; c++) v += channels[c]![start + i]!;
-    mono[i] = v * scale;
-  }
-  sanitize(mono);
+  const { mono, side } = await sliceMono(bufferSource(buffer), [{ start, end }], undefined, signal);
   onProgress?.("Scanning", 0.5);
   const { magDb } = await stftPower(
     mono,
@@ -1466,6 +1561,7 @@ export async function scanExcerpt(
     mono.length,
     (p) => onProgress?.("Scanning", 0.5 + 0.45 * p),
     signal,
+    side,
   );
   onProgress?.("Done", 1);
   return resampleFramesToDisplay(
@@ -1514,7 +1610,7 @@ async function analyzeStreamingWav(
   const regions = longRegions(stats.envelope, source.length, sampleRate);
   const excerpt = excerptRegion(source.length, sampleRate);
   onProgress?.("Measuring", 0.32);
-  const { mono, spans } = await sliceMono(source, regions, excerpt, signal);
+  const { mono, side, spans } = await sliceMono(source, regions, excerpt, signal);
   onProgress?.("Spectrum", 0.35);
 
   const dsp = await runDspParallel(
@@ -1529,6 +1625,7 @@ async function analyzeStreamingWav(
     },
     signal,
     { rateConfirmed: true },
+    side,
   );
 
   // 16-bit-in-24-bit pad check from short probes spread across the song:
@@ -1614,8 +1711,29 @@ export async function analyzeFile(
     (navigator as Navigator & { deviceMemory?: number }).deviceMemory! <= 4;
   const maxBytes = lowMemory ? 200 * 1024 * 1024 : 600 * 1024 * 1024;
 
+  // Size gate first: an oversized file that can't stream (not PCM WAV) is
+  // rejected from its header, before hashing reads every byte of it.
+  // Structural WAV check (cheap header reads) decides the streaming path.
+  // Failure/corruption falls straight through.
+  let wavMeta: WavPcmMeta | null = null;
+  if (file.size > maxBytes) {
+    wavMeta = await wavMetaFromBlob(file).catch(() => null);
+    throwIfAborted(signal);
+    if (!wavMeta) {
+      const header = await file.slice(0, 512 * 1024).arrayBuffer();
+      throwIfAborted(signal);
+      throw new Error(oversizeMessage(sniffContainer(header, file.name, file.type).codec));
+    }
+  }
+
   // Result cache: identical bytes skip decode + DSP entirely.
-  const key = await cacheKeyForFile(file);
+  let key: string | null;
+  try {
+    key = await cacheKeyForFile(file, signal);
+  } catch (err) {
+    if (err instanceof CacheHashAborted) throw new CancelledError();
+    throw err;
+  }
   throwIfAborted(signal);
   if (key) {
     const hit = await cacheGet(key);
@@ -1633,21 +1751,10 @@ export async function analyzeFile(
     }
   }
 
-  // Structural WAV check (cheap header reads) decides the streaming path
-  // before any full-file read. Failure/corruption falls straight through.
-  let wavMeta: WavPcmMeta | null = null;
-  if (file.size > maxBytes) {
-    wavMeta = await wavMetaFromBlob(file).catch(() => null);
-  }
   if (wavMeta) {
     return analyzeStreamingWav(file, wavMeta, key, onProgress, signal);
   }
 
-  if (file.size > maxBytes) {
-    const header = await file.slice(0, 512 * 1024).arrayBuffer();
-    throwIfAborted(signal);
-    throw new Error(oversizeMessage(sniffContainer(header, file.name, file.type).codec));
-  }
   const arrayBuffer = await file.arrayBuffer();
   throwIfAborted(signal);
   const container = sniffContainer(arrayBuffer, file.name, file.type);
@@ -1769,18 +1876,29 @@ export async function analyzeDecodedAudio(
       },
       signal,
       dspOptions,
+      sliced.side,
     );
     loud = { ...stats };
   } else {
     const full = await mixDownWithStats(audio, true, signal);
+    // The same windows runDsp would pick from the full mix, sliced compactly
+    // with their side signal so stereo content is measured per channel.
+    const regions = pickRegions(full.mono, audio.sampleRate);
+    const excerpt = excerptRegion(full.mono.length, audio.sampleRate);
+    const sliced = await sliceMono(bufferSource(audio), regions, excerpt, signal);
     dsp = await runDspParallel(
-      full.mono,
+      sliced.mono,
       audio.sampleRate,
       full.clipFraction,
       onProgress,
-      undefined,
+      {
+        ...sliced.spans,
+        excerptStartSec: excerpt.start / audio.sampleRate,
+        excerptDurSec: (excerpt.end - excerpt.start) / audio.sampleRate,
+      },
       signal,
       dspOptions,
+      sliced.side,
     );
     loud = {
       peakDb: full.peakDb,
@@ -1903,6 +2021,62 @@ export function compareAnalyses(
       headline: "Shared-passage comparison is unavailable",
       detail:
         "The files have not both been measured over the same passages. No quality preference is shown. You can still listen to the aligned copies or reload the files to retry.",
+    };
+  }
+  // Same loudness contour is not the same recording: over the shared
+  // passages the low/mid tonal balance must agree as well.
+  // Missing evidence never counts as a pass: with both profiles measured but
+  // too few bands below the ceiling to judge, the match stays unconfirmed.
+  const profiled = !!(ac?.contentBandsDb && bc?.contentBandsDb);
+  const deviation = profiled
+    ? contentDeviationDb(ac!.contentBandsDb!, bc!.contentBandsDb!, Math.min(a.cutoffHz, b.cutoffHz))
+    : null;
+  if (profiled && deviation === null) {
+    return {
+      ...result,
+      identityStatus: "uncertain",
+      winner: "tie",
+      confidence: "low",
+      outcome: "not-comparable",
+      reasons: ["identity-uncertain"],
+      coverage: ac,
+      headline: "Recording match is uncertain",
+      detail:
+        "The files rise and fall in loudness together, but too little of their audio lies below the lower copy's frequency ceiling to confirm they hold the same music. No copy is recommended. You can still listen to both files.",
+    };
+  }
+  // The time pattern: when each band rises and falls must match too.
+  const pattern =
+    ac?.content && bc?.content
+      ? contentPatternCorrelation(ac.content, bc.content, Math.min(a.cutoffHz, b.cutoffHz))
+      : undefined;
+  if (pattern === null || (pattern !== undefined && pattern < CONTENT_MIN_CORRELATION)) {
+    return {
+      ...result,
+      identityStatus: "uncertain",
+      winner: "tie",
+      confidence: "low",
+      outcome: "not-comparable",
+      reasons: ["identity-uncertain"],
+      coverage: ac,
+      headline: "Recording match is uncertain",
+      detail:
+        pattern === null
+          ? "The files rise and fall in loudness together, but the shared passages hold too little changing low and middle frequency content to confirm they are the same recording. No copy is recommended. You can still listen to both files."
+          : "The files rise and fall in loudness together, but over the same passages their notes and instruments change at different moments, so they are likely different recordings. No copy is recommended. You can still listen to both files.",
+    };
+  }
+  if (deviation !== null && deviation > CONTENT_MISMATCH_DB) {
+    return {
+      ...result,
+      identityStatus: "uncertain",
+      winner: "tie",
+      confidence: "low",
+      outcome: "not-comparable",
+      reasons: ["identity-uncertain"],
+      coverage: ac,
+      headline: "Recording match is uncertain",
+      detail: `The files rise and fall in loudness together, but over the same passages their low and middle frequencies differ by ${deviation.toFixed(1)} dB on average. They may be different recordings or substantially different masters, so no copy is recommended. You can still listen to both files.`,
     };
   }
   result.coverage = ac;

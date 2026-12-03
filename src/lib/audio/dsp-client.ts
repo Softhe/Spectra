@@ -73,10 +73,12 @@ export async function runDspParallel(
   spans?: DspSpans,
   signal?: AbortSignal,
   options?: DspOptions,
+  /** (L−R)/2 in the same layout as `mono`; see stftPower. */
+  side?: Float32Array,
 ): Promise<DspResult> {
   throwIfAborted(signal);
   if (!(await probeWorker())) {
-    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options);
+    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options, side);
   }
   throwIfAborted(signal);
 
@@ -92,7 +94,7 @@ export async function runDspParallel(
     });
   } catch {
     console.warn("[spectra] worker unavailable, analyzing on main thread");
-    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options);
+    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options, side);
   }
 
   const active = worker;
@@ -140,7 +142,7 @@ export async function runDspParallel(
         cleanup();
         reject(new Error("Analysis worker failed to start."));
       };
-      active.postMessage({ jobId, mono, sampleRate, clipFraction, spans, options });
+      active.postMessage({ jobId, mono, side, sampleRate, clipFraction, spans, options });
     });
   } catch (err) {
     // A cancelled run is intentional — never resurrect it as main-thread
@@ -158,7 +160,7 @@ export async function runDspParallel(
       err instanceof Error ? err.message : "worker failed",
       "— retrying on main thread",
     );
-    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options);
+    return runDsp(mono, sampleRate, clipFraction, onProgress, spans, signal, options, side);
   } finally {
     worker.terminate();
   }

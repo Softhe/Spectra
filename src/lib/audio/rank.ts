@@ -4,7 +4,7 @@
 // panel always describe the same evidence.
 import { compareAnalyses } from "./analyze";
 import type { Analysis, Comparison } from "./types";
-import type { RefinedMetrics } from "./refine";
+import { pairKey, type RefinedMetrics } from "./refine";
 
 /**
  * An analysis with its refined metrics substituted where available. The
@@ -28,6 +28,9 @@ export function analysisWithRefined(
     sourceLimited: ref.sourceLimited,
     hfOccupancy: ref.hfOccupancy,
     hfSlope: ref.hfSlope,
+    ...(ref.meanDb && ref.meanDbHzPerBin
+      ? { meanDb: ref.meanDb, meanDbHzPerBin: ref.meanDbHzPerBin }
+      : {}),
   };
 }
 
@@ -53,6 +56,8 @@ export function rankedIds(
   refined?: Record<string, RefinedMetrics>,
   outsiders: Set<string> = new Set(),
   requireShared = false,
+  /** Pair-specific measurements (Refinement.pairs); they win over `refined`. */
+  pairs?: Record<string, Record<string, RefinedMetrics>>,
 ): Ranking {
   outsiders = new Set(outsiders);
   const eligible = new Set<string>();
@@ -67,7 +72,13 @@ export function rankedIds(
     for (let j = i + 1; j < patched.length; j++) {
       const ci = patched[i]!;
       const cj = patched[j]!;
-      const c = compareAnalyses(ci.v, cj.v);
+      const own = pairs?.[pairKey(ci.f.id, cj.f.id)];
+      const c = own
+        ? compareAnalyses(
+            analysisWithRefined(ci.f, own[ci.f.id], requireShared),
+            analysisWithRefined(cj.f, own[cj.f.id], requireShared),
+          )
+        : compareAnalyses(ci.v, cj.v);
       pairwise[`${ci.f.id}|${cj.f.id}`] = c;
       // A different song scores nothing: a win against it says nothing
       // about which copy of THIS song is better, and a guarded tie would
@@ -124,4 +135,24 @@ export function pairComparison(ranking: Ranking, idA: string, idB: string): Comp
     cutoffDeltaHz: -flipped.cutoffDeltaHz,
     songMatch: flipped.songMatch && { ...flipped.songMatch, lagSec: -flipped.songMatch.lagSec },
   };
+}
+
+/**
+ * Displayed standing per id: 1-based competition rank by points, so files
+ * with equal points share a rank ("1, 1, 3") instead of being split by the
+ * score/cutoff/filename tie-breakers `order` uses. A rename must never change
+ * which of two equally ranked copies reads as first. Outsiders get null.
+ */
+export function standings(ranking: Ranking): Record<string, number | null> {
+  const out: Record<string, number | null> = {};
+  const ranked = ranking.order.filter((id) => !ranking.outsiders.has(id));
+  ranked.forEach((id, i) => {
+    const prev = ranked[i - 1];
+    out[id] =
+      prev !== undefined && ranking.pointsById[prev] === ranking.pointsById[id]
+        ? out[prev]!
+        : i + 1;
+  });
+  for (const id of ranking.outsiders) out[id] = null;
+  return out;
 }

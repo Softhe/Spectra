@@ -18,7 +18,7 @@ import {
   type DspOptions,
 } from "./analyze";
 import { runDspParallel } from "./dsp-client";
-import { songMatchOf, type SongMatch } from "./align";
+import { contentBandsDb, songMatchOf, type ContentChunks, type SongMatch } from "./align";
 import { bufferSource, type SliceSource } from "./source";
 import { WavPcmSource, wavMetaFromBlob } from "./wav-source";
 import type { Analysis, QualityClass, RolloffKind, ScoreParts } from "./types";
@@ -36,6 +36,9 @@ export type RefinedMetrics = {
   score: number;
   scoreParts: ScoreParts;
   sourceLimited: boolean;
+  /** Mean spectrum over the shared passages, so the plot shows this evidence. */
+  meanDb?: Float32Array;
+  meanDbHzPerBin?: number;
 };
 
 /**
@@ -60,8 +63,17 @@ export type Refinement = {
   windows: number;
   measuredSec: number;
   overlapSec: number;
-  /** Refined verdicts keyed by analysis id (files that could not be refined absent). */
+  /**
+   * Group-wide refined verdicts keyed by analysis id (files that could not
+   * be refined absent; empty when the group stretch was too short). Window
+   * counts above describe this group measurement (0 when there is none).
+   */
   refined: Record<string, RefinedMetrics>;
+  /**
+   * Pair-specific measurements over a pair's own overlap, keyed by
+   * pairKey(), each holding both members' metrics. See pairRefined().
+   */
+  pairs?: Record<string, Record<string, RefinedMetrics>>;
 };
 
 /**
@@ -175,12 +187,11 @@ async function openSource(analysis: Analysis, signal?: AbortSignal): Promise<Sli
 
 async function remeasure(
   analysis: Analysis,
+  source: SliceSource,
   windows: Span[],
   offset: number,
   signal?: AbortSignal,
-  open: OpenSource = openSource,
-): Promise<RefinedMetrics | null> {
-  const source = await open(analysis, signal);
+): Promise<(RefinedMetrics & { contentBandsDb: number[]; content?: ContentChunks }) | null> {
   const sr = source.sampleRate;
   const regions = windows.map((w) => {
     const len = Math.round((w.end - w.start) * sr);
@@ -188,19 +199,21 @@ async function remeasure(
     return { start, end: Math.min(source.length, start + len) };
   });
   if (regions.some((r) => r.end - r.start < 2048)) return null;
-  const { mono, spans } = await sliceMono(source, regions, undefined, signal);
+  const { mono, side, spans, clipFraction } = await sliceMono(source, regions, undefined, signal);
   const decode = analysis.decode ?? { rateConfirmed: true, sourceRateHint: null };
   const options: DspOptions = decode.rateConfirmed
-    ? { rateConfirmed: true }
-    : { rateConfirmed: false, sourceRate: decode.sourceRateHint };
+    ? { rateConfirmed: true, contentChunks: true }
+    : { rateConfirmed: false, sourceRate: decode.sourceRateHint, contentChunks: true };
   const dsp = await runDspParallel(
     mono,
     sr,
-    sharedClipFraction(mono, spans.regions),
+    // Measured on the original channels over exactly these windows.
+    clipFraction,
     undefined,
     spans,
     signal,
     options,
+    side,
   );
   return {
     id: analysis.id,
@@ -213,8 +226,39 @@ async function remeasure(
     score: dsp.score,
     scoreParts: dsp.scoreParts,
     sourceLimited: dsp.sourceLimited,
+    meanDb: dsp.meanDb,
+    meanDbHzPerBin: dsp.meanDbHzPerBin,
+    contentBandsDb: contentBandsDb(dsp.meanDb, dsp.meanDbHzPerBin),
+    content: dsp.content,
   };
 }
+
+/** Key for a pair's own measurement, independent of argument order. */
+export function pairKey(idA: string, idB: string): string {
+  return idA < idB ? `${idA}|${idB}` : `${idB}|${idA}`;
+}
+
+/**
+ * The measurements a pair is judged on: its own shared passages when the
+ * group-wide stretch was too short for it, otherwise the group's.
+ */
+export function pairRefined(
+  refinement: Refinement | null | undefined,
+  idA: string,
+  idB: string,
+): [RefinedMetrics | undefined, RefinedMetrics | undefined] {
+  const own = refinement?.pairs?.[pairKey(idA, idB)];
+  if (own) return [own[idA], own[idB]];
+  return [refinement?.refined[idA], refinement?.refined[idB]];
+}
+
+/**
+ * A pair gets its own measurement when it overlaps for at least this long
+ * and the group-wide stretch covers less than PAIR_SHARE_MIN of that overlap
+ * (a short excerpt in a third slot must not shrink two full copies' evidence).
+ */
+const PAIR_MIN_OVERLAP_SEC = 12;
+const PAIR_SHARE_MIN = 0.5;
 
 /**
  * Comparable copies need common windows: even equal-duration copies can
@@ -224,10 +268,22 @@ export function needsRefinement(analyses: Analysis[], alignment: GroupAlignment)
   return analyses.length >= 2 && analyses.some((x) => x.id === alignment.refId);
 }
 
+type Job = {
+  key: string;
+  members: string[];
+  windows: Span[];
+  overlapSec: number;
+};
+
 /**
- * Shared-window refinement for the files in `alignment` that verified as the same song. One unreadable file is skipped
- * without killing the rest. Returns null when there is nothing to gain or
- * nothing could be refined. callers must withhold a preference when common measurement is unavailable.
+ * Shared-window refinement for the files in `alignment` that verified as the
+ * same song. The group is measured over the stretch every copy covers; a pair
+ * whose own overlap is much longer than that stretch (or when the stretch
+ * collapses, e.g. two excerpts from different parts of one reference) is also
+ * measured over its own overlap. Each file is opened once and serves every
+ * measurement it belongs to. One unreadable file is skipped without killing
+ * the rest. Returns null when nothing could be refined; callers must withhold
+ * a preference when common measurement is unavailable.
  */
 export async function refineAnalyses(
   analyses: Analysis[],
@@ -244,35 +300,77 @@ export async function refineAnalyses(
   if (group.length < 2 || !needsRefinement(group, alignment)) return null;
   throwIfAborted(signal);
 
-  // The stretch of reference time every copy covers.
-  let lo = 0;
-  let hi = ref.durationSec;
-  for (const x of group) {
-    const off = alignment.offsetById[x.id] ?? 0;
-    lo = Math.max(lo, -off);
-    hi = Math.min(hi, x.durationSec - off);
-  }
-  if (hi - lo < 2) return null;
-  const windows = sharedWindows(ref.envelope, lo, hi);
+  // The stretch of reference time a set of copies covers together.
+  const span = (members: Analysis[]) => {
+    let lo = 0;
+    let hi = ref.durationSec;
+    for (const x of members) {
+      const off = alignment.offsetById[x.id] ?? 0;
+      lo = Math.max(lo, -off);
+      hi = Math.min(hi, x.durationSec - off);
+    }
+    return { lo, hi, len: hi - lo };
+  };
+  const ids = (members: Analysis[]) => members.map((f) => f.id).sort();
+  const jobFor = (members: Analysis[], lo: number, hi: number): Job => {
+    const windows = sharedWindows(ref.envelope!, lo, hi);
+    return {
+      key: JSON.stringify([ref.id, ids(members), windows]),
+      members: ids(members),
+      windows,
+      overlapSec: hi - lo,
+    };
+  };
 
-  const refined: Record<string, RefinedMetrics> = {};
+  const whole = span(group);
+  const groupJob = whole.len >= 2 ? jobFor(group, whole.lo, whole.hi) : null;
+  const pairJobs = new Map<string, Job>();
+  if (group.length > 2 || !groupJob) {
+    for (let i = 0; i < group.length; i++) {
+      for (let j = i + 1; j < group.length; j++) {
+        const pair = [group[i]!, group[j]!];
+        const own = span(pair);
+        if (own.len < PAIR_MIN_OVERLAP_SEC) continue;
+        if (groupJob && whole.len >= PAIR_SHARE_MIN * own.len) continue;
+        pairJobs.set(pairKey(pair[0]!.id, pair[1]!.id), jobFor(pair, own.lo, own.hi));
+      }
+    }
+  }
+  const jobs = [...(groupJob ? [groupJob] : []), ...pairJobs.values()];
+  if (jobs.length === 0) return null;
+
+  const results = new Map<Job, Record<string, RefinedMetrics>>(jobs.map((job) => [job, {}]));
   for (let i = 0; i < group.length; i++) {
     const x = group[i]!;
+    const mine = jobs.filter((job) => job.members.includes(x.id));
+    if (mine.length === 0) continue;
     throwIfAborted(signal);
     onProgress?.(`re-measuring ${x.fileName}`, 0.05 + (0.9 * i) / group.length);
     try {
-      const metrics = await remeasure(x, windows, alignment.offsetById[x.id] ?? 0, signal, open);
-      if (metrics)
-        refined[x.id] = {
-          ...metrics,
+      const source = await open(x, signal);
+      for (const job of mine) {
+        const metrics = await remeasure(
+          x,
+          source,
+          job.windows,
+          alignment.offsetById[x.id] ?? 0,
+          signal,
+        );
+        if (!metrics) continue;
+        const { contentBandsDb: bands, content, ...rest } = metrics;
+        results.get(job)![x.id] = {
+          ...rest,
           coverage: {
             status: "shared",
-            key: JSON.stringify([ref.id, group.map((f) => f.id).sort(), windows]),
-            windows: windows.length,
-            measuredSec: windows.reduce((n, w) => n + (w.end - w.start), 0),
-            overlapSec: hi - lo,
+            key: job.key,
+            windows: job.windows.length,
+            measuredSec: job.windows.reduce((n, w) => n + (w.end - w.start), 0),
+            overlapSec: job.overlapSec,
+            contentBandsDb: bands,
+            content,
           },
         };
+      }
     } catch (err) {
       // A slot cleared mid-run (or one unreadable file) must not take the
       // group down with it. a cancellation aborts everything, the rest skip.
@@ -280,13 +378,23 @@ export async function refineAnalyses(
       throwIfAborted(signal);
     }
   }
-  if (Object.keys(refined).length < 2) return null;
+
+  const groupRefined = groupJob ? results.get(groupJob)! : {};
+  const refined = Object.keys(groupRefined).length >= 2 ? groupRefined : {};
+  const pairs: Record<string, Record<string, RefinedMetrics>> = {};
+  for (const [key, job] of pairJobs) {
+    const got = results.get(job)!;
+    if (Object.keys(got).length === 2) pairs[key] = got;
+  }
+  if (Object.keys(refined).length === 0 && Object.keys(pairs).length === 0) return null;
   onProgress?.("done", 1);
+  const measured = Object.keys(refined).length > 0 && groupJob;
   return {
     refId: ref.id,
-    windows: windows.length,
-    overlapSec: hi - lo,
-    measuredSec: windows.reduce((n, w) => n + (w.end - w.start), 0),
+    windows: measured ? groupJob.windows.length : 0,
+    overlapSec: measured ? groupJob.overlapSec : 0,
+    measuredSec: measured ? groupJob.windows.reduce((n, w) => n + (w.end - w.start), 0) : 0,
     refined,
+    pairs,
   };
 }

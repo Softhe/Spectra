@@ -2,7 +2,7 @@ import { Headphones } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SlotBadge } from "@/components/file-slot";
 import { SLOT_LABELS } from "@/components/slot-labels";
-import { pairComparison } from "@/lib/audio/rank";
+import { pairComparison, standings } from "@/lib/audio/rank";
 import type { Ranking } from "@/lib/audio/rank";
 import type { Refinement } from "@/lib/audio/refine";
 import { formatHz } from "@/lib/audio/format";
@@ -45,7 +45,10 @@ export function Leaderboard({
   const rows = ranking.order
     .map((fid) => ({ fid, analysis: filesById[fid] }))
     .filter((r) => r.analysis);
-  const rankedCount = rows.filter((r) => !ranking.outsiders.has(r.fid)).length;
+  const standing = standings(ranking);
+  const tied = (fid: string) =>
+    standing[fid] != null &&
+    Object.entries(standing).some(([other, n]) => other !== fid && n === standing[fid]);
   const pairs: [string, string][] = [];
   for (let i = 0; i < rows.length; i++) {
     for (let j = i + 1; j < rows.length; j++) {
@@ -74,17 +77,34 @@ export function Leaderboard({
         {rows.map((row, rank) => {
           const slot = slotOfId[row.fid];
           const points = ranking.pointsById[row.fid] ?? 0;
-          const wins = rows
+          // Only pairs that produced a usable verdict count toward the total:
+          // a pair that is not comparable earned neither side anything.
+          const verdicts = rows
             .filter((other) => other.fid !== row.fid && !ranking.outsiders.has(other.fid))
             .map((other) => pairComparison(ranking, row.fid, other.fid))
-            .filter((c) => c && c.winner === "a").length;
+            .filter(
+              (c) =>
+                c &&
+                c.outcome !== "not-comparable" &&
+                !c.reasons.includes("shared-measurement-unavailable"),
+            );
+          const wins = verdicts.filter(
+            (c) => c!.outcome === "preferred" && c!.winner === "a",
+          ).length;
           return (
             <li
               key={row.fid}
               className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/60 py-3 last:border-b-0"
             >
-              <span className="w-6 font-mono text-sm text-faint tabular-nums">
-                {ranking.outsiders.has(row.fid) ? "N/A" : `${rank + 1}.`}
+              <span
+                className="w-7 font-mono text-sm text-faint tabular-nums"
+                title={tied(row.fid) ? "Tied on points with another copy" : undefined}
+              >
+                {ranking.outsiders.has(row.fid)
+                  ? "N/A"
+                  : tied(row.fid)
+                    ? `=${standing[row.fid]}`
+                    : `${standing[row.fid]}.`}
               </span>
               {slot && (
                 <span
@@ -122,7 +142,7 @@ export function Leaderboard({
                     className="font-mono text-xs text-faint tabular-nums"
                     title="Comparisons favoring this copy"
                   >
-                    {wins}/{rankedCount - 1} preferences
+                    {wins}/{verdicts.length} preferences
                   </span>
                 </>
               )}
@@ -174,7 +194,7 @@ export function Leaderboard({
                 variant={focused ? "default" : "outline"}
                 size="sm"
                 onClick={() => onPairStart(x, y)}
-                aria-label="Start a matched-loudness A/B preview of this pair"
+                aria-label={`Start a matched-loudness A/B preview of File ${lx} and File ${ly}`}
               >
                 <Headphones className="size-3.5" />
                 {lx}⇄{ly}

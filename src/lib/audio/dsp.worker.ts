@@ -9,6 +9,7 @@ import { runDsp, type DspOptions, type DspSpans } from "./analyze";
 type AnalyzeMessage = {
   jobId: number;
   mono: Float32Array;
+  side?: Float32Array;
   sampleRate: number;
   clipFraction: number;
   spans?: DspSpans;
@@ -23,7 +24,7 @@ type WorkerScope = {
 const scope = self as unknown as WorkerScope;
 
 scope.onmessage = async (e: MessageEvent<AnalyzeMessage>) => {
-  const { jobId, mono, sampleRate, clipFraction, spans, options } = e.data;
+  const { jobId, mono, side, sampleRate, clipFraction, spans, options } = e.data;
   const post = scope.postMessage.bind(scope);
   // Capability ping (no transferables): proves module workers execute here.
   if ((e.data as { ping?: boolean }).ping) {
@@ -41,6 +42,7 @@ scope.onmessage = async (e: MessageEvent<AnalyzeMessage>) => {
       spans,
       undefined,
       options,
+      side,
     );
     post({ jobId, type: "done", result }, [result.meanDb.buffer, result.spectrogram.frames.buffer]);
   } catch (err) {

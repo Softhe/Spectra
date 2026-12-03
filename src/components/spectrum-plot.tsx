@@ -1,5 +1,5 @@
 import { Trophy } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { limitLabel } from "@/lib/audio/analyze";
 import { formatHz, frequencyTicksKHz } from "@/lib/audio/format";
 import type { Analysis, SlotId } from "@/lib/audio/types";
@@ -18,6 +18,11 @@ const SLOTS: SlotId[] = ["a", "b", "c", "d"];
 type Props = {
   /** Ready analyses in slot order (up to 4), refined values already patched. */
   files: (Analysis | null)[];
+  /**
+   * The same slots' whole-file analyses. When any file in `files` carries a
+   * shared-passage measurement, a toggle switches between the two views.
+   */
+  baseFiles?: (Analysis | null)[];
   /** Slot letter whose trace gets the winner treatment (focused pair). */
   winnerSlot?: SlotId | null;
   className?: string;
@@ -75,7 +80,12 @@ function drawTrace(
   ctx.stroke();
 }
 
-export function SpectrumPlot({ files, winnerSlot, className }: Props) {
+export function SpectrumPlot({ files: sharedFiles, baseFiles, winnerSlot, className }: Props) {
+  const hasShared = sharedFiles.some((f) => f?.comparisonCoverage?.status === "shared");
+  const [view, setView] = useState<"shared" | "whole">("shared");
+  const showShared = hasShared && view === "shared";
+  // Curves and ceiling markers always come from the same measurement.
+  const files = showShared || !baseFiles ? sharedFiles : baseFiles;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -339,9 +349,38 @@ export function SpectrumPlot({ files, winnerSlot, className }: Props) {
         <div>
           <h2 className="text-sm font-medium text-fg">Average spectrum</h2>
           <p className="mt-0.5 max-w-2xl text-xs leading-relaxed text-muted">
-            Base-analysis spectrum. Comparison markers may use shared-passage measurements. A cutoff
-            does not establish an original bitrate.
+            {showShared
+              ? "Measured over the passages every copy shares, the same evidence behind the verdict."
+              : "Measured over each file's own analysis windows."}{" "}
+            A cutoff does not establish an original bitrate.
           </p>
+          {hasShared && baseFiles && (
+            <div
+              role="group"
+              aria-label="Spectrum measurement"
+              className="mt-2 inline-flex rounded-md border border-border p-0.5 font-mono text-[11px]"
+            >
+              {(
+                [
+                  ["shared", "Shared passages"],
+                  ["whole", "Whole file"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={view === value}
+                  onClick={() => setView(value)}
+                  className={cn(
+                    "rounded px-2 py-0.5 transition-colors",
+                    view === value ? "bg-bg-subtle text-fg" : "text-muted hover:text-fg",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap gap-3 font-mono text-xs sm:gap-4">
           {files.map((f, i) =>
