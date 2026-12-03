@@ -63,7 +63,28 @@ node --experimental-strip-types --no-warnings \
 #    each real-file case skips when its file is absent)
 node --experimental-strip-types --no-warnings \
   --loader ./scripts/corpus/ts-resolve.mjs ./scripts/corpus/sniff-check.mjs
+
+# 6. End-to-end decisions (self-contained: synthesizes four 30 s stereo
+#    songs, encodes them with FFmpeg, decodes to stereo f32 and runs the
+#    public compareGroup pipeline). Needs only $FF; ~2 minutes.
+FF=$FF node --experimental-strip-types --no-warnings \
+  --loader ./scripts/corpus/ts-resolve.mjs ./scripts/corpus/e2e-compare.mjs
 ```
+
+`score-corpus.mjs` grades the detector (`compareQualityMeasurements`) on mono
+dumps. `e2e-compare.mjs` grades what users see: recording match, shared-passage
+refinement, the content checks and the final verdict, on stereo decodes. It
+counts correct preferences, missed preferences (withheld on a true quality
+pair), false preferences and cross-song preferences separately, so withholding
+more verdicts can't read as better accuracy; any false or cross-song
+preference exits 1. Snapshot (FFmpeg 7.0.2 static, also passes on 6.0): 44 correct, 0 missed, 0
+false, 8/8 cross-song pairs rejected. Same-recording content-pattern
+correlations ranged 0.83–1.00 (lowest: 32–64 kbps Opus), different songs
+0.01–0.35, against the 0.6 threshold in `align.ts`.
+
+On Node builds without built-in TypeScript, replace
+`--experimental-strip-types` with `--loader ./scripts/corpus/ts-transpile.mjs`
+(after the resolve loader).
 
 `ts-resolve.mjs` is a tiny ESM hook that lets plain Node import the repo's
 extensionless TypeScript sources, so the harness always tests real code —

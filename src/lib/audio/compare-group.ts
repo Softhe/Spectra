@@ -10,8 +10,8 @@ import {
   type DecodedFileInfo,
 } from "./analyze";
 import { compareDecodedSources, type EquivalenceResult } from "./equivalence";
-import { analysisWithRefined, pairComparison, rankedIds } from "./rank";
-import { alignGroup, refineAnalyses, type RefinedMetrics } from "./refine";
+import { analysisWithRefined, pairComparison, rankedIds, standings } from "./rank";
+import { alignGroup, pairRefined, refineAnalyses, type RefinedMetrics } from "./refine";
 import { bufferSource } from "./source";
 import type { Analysis, Comparison, QualityClass, RolloffKind, SlotId } from "./types";
 
@@ -63,7 +63,7 @@ export type FileReport = {
   base: Measurement;
   /** Shared-passage re-measurement used for the verdict; null when unavailable. */
   shared: Measurement | null;
-  /** 1-based rank among comparable copies; null for files that were not ranked. */
+  /** 1-based rank among comparable copies (equal points share a rank); null when unranked. */
   rank: number | null;
   points: number;
   /** True when the file was excluded from ranking (different or unverified recording). */
@@ -90,6 +90,8 @@ export type PairReport = {
   headline: string;
   detail: string;
   cutoffDeltaHz: number;
+  /** Seconds of shared passages this pair was measured over; null when none. */
+  measuredSec: number | null;
   lagSec: number | null;
   correlation: number | null;
 };
@@ -199,10 +201,7 @@ export async function compareGroup(
       .filter(([, m]) => m.status !== "same")
       .map(([id]) => id),
   );
-  const ranking = rankedIds(analyses, refinement?.refined, outsiders, true);
-  const display = new Map(
-    analyses.map((a) => [a.id, analysisWithRefined(a, refinement?.refined[a.id], true)]),
-  );
+  const ranking = rankedIds(analyses, refinement?.refined, outsiders, true, refinement?.pairs);
 
   const pairs: PairReport[] = [];
   for (let i = 0; i < analyses.length; i++) {
@@ -212,7 +211,13 @@ export async function compareGroup(
       const y = analyses[j]!;
       const la = labelById.get(x.id)!;
       const lb = labelById.get(y.id)!;
-      const verdict = compareAnalyses(display.get(x.id)!, display.get(y.id)!, { a: la, b: lb });
+      // A pair measured over its own overlap is judged on that measurement.
+      const [rx, ry] = pairRefined(refinement, x.id, y.id);
+      const verdict = compareAnalyses(
+        analysisWithRefined(x, rx, true),
+        analysisWithRefined(y, ry, true),
+        { a: la, b: lb },
+      );
       const ha = inputs[i]!.sha256;
       const hb = inputs[j]!.sha256;
       const bytes = !!ha && !!hb && ha === hb;
@@ -261,12 +266,14 @@ export async function compareGroup(
         headline: verdict.headline,
         detail: verdict.detail,
         cutoffDeltaHz: verdict.cutoffDeltaHz,
+        measuredSec: verdict.coverage?.measuredSec ?? null,
         lagSec: verdict.songMatch?.lagSec ?? null,
         correlation: verdict.songMatch?.correlation ?? null,
       });
     }
   }
 
+  const standing = standings(ranking);
   const files: FileReport[] = analyses.map((a, i) => {
     const refined = refinement?.refined[a.id];
     const unranked = ranking.outsiders.has(a.id);
@@ -294,9 +301,7 @@ export async function compareGroup(
       stereoWidth: a.stereoWidth,
       base: measurement(a),
       shared: refined ? measurement(refined) : null,
-      rank: unranked
-        ? null
-        : ranking.order.filter((id) => !ranking.outsiders.has(id)).indexOf(a.id) + 1,
+      rank: standing[a.id] ?? null,
       points: ranking.pointsById[a.id] ?? 0,
       unranked,
     };
@@ -305,13 +310,14 @@ export async function compareGroup(
   return {
     files,
     pairs,
-    sharedPassages: refinement
-      ? {
-          windows: refinement.windows,
-          measuredSec: refinement.measuredSec,
-          overlapSec: refinement.overlapSec,
-        }
-      : null,
+    sharedPassages:
+      refinement && refinement.windows > 0
+        ? {
+            windows: refinement.windows,
+            measuredSec: refinement.measuredSec,
+            overlapSec: refinement.overlapSec,
+          }
+        : null,
     recommendation: recommend(analyses, pairs, ranking, labelById),
   };
 }

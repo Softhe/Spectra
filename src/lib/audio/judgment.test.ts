@@ -815,6 +815,24 @@ describe("runDsp unconfirmed decode rate", () => {
       assert.notEqual(r.qualityClass, "lossless");
       assert.ok(r.hfOccupancy < 0.05, `hfOccupancy ${r.hfOccupancy}`);
     });
+    it("does not grade sparse low-frequency music as telephone quality", async () => {
+      // Loud chord below 600 Hz, near-empty mid band, 16-bit quantized like
+      // the corpus "quiet" reference. Gating silence on the mid band alone
+      // threw every frame away and graded this lossless source telephone.
+      const sr = 44100;
+      const mono = new Float32Array(sr * 8);
+      for (let i = 0; i < mono.length; i++) {
+        const t = i / sr;
+        const v =
+          0.16 * Math.sin(2 * Math.PI * 220 * t) +
+          0.11 * Math.sin(2 * Math.PI * 277.18 * t) +
+          0.09 * Math.sin(2 * Math.PI * 329.63 * t);
+        mono[i] = Math.round(v * 32767) / 32767;
+      }
+      const r = await runDsp(mono, sr, 0);
+      assert.notEqual(r.qualityClass, "telephone");
+      assert.ok(r.cutoffHz > 15000, `cutoff ${r.cutoffHz}`);
+    });
     it("finds a starved encode's low-pass near 5 kHz", async () => {
       const r = await runDsp(shapedNoise(44100, 5000), 44100, 0);
       assert.ok(r.cutoffHz > 4300 && r.cutoffHz < 5700, `cutoff ${r.cutoffHz}`);

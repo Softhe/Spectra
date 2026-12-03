@@ -1,4 +1,4 @@
-import type { Envelope, SongMatch } from "./align";
+import type { ContentChunks, Envelope, SongMatch } from "./align";
 
 export type QualityClass = "lossless" | "high" | "medium" | "standard" | "low" | "telephone";
 
@@ -38,6 +38,13 @@ export type ComparisonCoverage = {
   windows?: number;
   measuredSec?: number;
   overlapSec?: number;
+  /**
+   * Third-octave band levels (dB) over the shared passages, for the content
+   * check in compareAnalyses (align.ts contentDeviationDb).
+   */
+  contentBandsDb?: number[];
+  /** Chunk-by-band levels over the shared passages (align.ts contentPatternCorrelation). */
+  content?: ContentChunks;
 };
 
 export type Analysis = {
@@ -66,7 +73,7 @@ export type Analysis = {
   sourceLimited: boolean;
   /** True when a very long file was analyzed from excerpts (memory guard). */
   liteAnalysis: boolean;
-  /** Sampled content hash for caching; equality does not prove full-file identity. */
+  /** Full-content digest used as the result-cache key (see cache.ts). */
   cacheKey: string | null;
   /**
    * How the decode rate came to be the one measured. Refinement passes and

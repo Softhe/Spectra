@@ -5,6 +5,10 @@ import {
   bTimeOf,
   envelopeFromMono,
   sampleEnvelope,
+  CONTENT_BAND_HZ,
+  CONTENT_MIN_CORRELATION,
+  contentPatternCorrelation,
+  sharedPassageLevels,
   songMatchOf,
   testLag,
   type Envelope,
@@ -217,5 +221,66 @@ describe("sampleEnvelope", () => {
     assert.equal(sampleEnvelope(env, 2.25), 3.25);
     assert.equal(sampleEnvelope(env, 99), 4);
     assert.equal(sampleEnvelope(env, -5), 1);
+  });
+});
+
+describe("sharedPassageLevels", () => {
+  const env = (power: number[]) => ({ blockSec: 1, power: Float32Array.from(power) });
+  const music = Array.from({ length: 30 }, () => 0.1);
+
+  it("ignores a quiet intro that only one copy has", () => {
+    // B = 10 s near-silent intro + the same 30 s of music at the same level.
+    const a = { envelope: env(music), durationSec: 30, rmsDb: -10 };
+    const b = { envelope: env([...Array(10).fill(1e-6), ...music]), durationSec: 40, rmsDb: -11.2 };
+    // A moment at reference (A) time t sits at t + 10 in B.
+    const levels = sharedPassageLevels(a, 0, b, 10);
+    assert.equal(levels.shared, true);
+    assert.ok(Math.abs(levels.a - levels.b) < 1e-6, `${levels.a} vs ${levels.b}`);
+  });
+
+  it("falls back to whole-file RMS without enough shared audio", () => {
+    const a = { envelope: env(music), durationSec: 30, rmsDb: -10 };
+    const b = { envelope: env(music), durationSec: 30, rmsDb: -13 };
+    assert.deepEqual(sharedPassageLevels(a, 0, b, 28), { a: -10, b: -13, shared: false });
+  });
+});
+
+describe("contentPatternCorrelation", () => {
+  const nb = CONTENT_BAND_HZ.length;
+  // A deterministic "melody": which band is loud changes every chunk.
+  const chunks = (seed: number, n: number, shape: (b: number, c: number) => number) => {
+    const out = new Float32Array(n * nb);
+    for (let c = 0; c < n; c++)
+      for (let b = 0; b < nb; b++)
+        out[c * nb + b] = -40 + 20 * Math.sin(seed * 1.7 * (b + 1) * (c + 3)) + shape(b, c);
+    return { chunks: out, counts: [n] };
+  };
+
+  it("matches one recording despite gain, EQ tilt and a loudness arc", () => {
+    const a = chunks(1, 32, () => 0);
+    const b = chunks(1, 32, (band, c) => -6 + band * 0.8 + 10 * Math.sin(c / 10));
+    assert.ok(contentPatternCorrelation(a, b, 20000)! > 0.99);
+  });
+
+  it("separates different music with the same overall shape", () => {
+    const r = contentPatternCorrelation(
+      chunks(1, 32, () => 0),
+      chunks(2, 32, () => 0),
+      20000,
+    );
+    assert.ok(r !== null && r < CONTENT_MIN_CORRELATION, String(r));
+  });
+
+  it("cannot judge a steady signal or too few chunks", () => {
+    const steady = { chunks: new Float32Array(32 * nb).fill(-30), counts: [32] };
+    assert.equal(contentPatternCorrelation(steady, steady, 20000), null);
+    assert.equal(
+      contentPatternCorrelation(
+        chunks(1, 4, () => 0),
+        chunks(1, 4, () => 0),
+        20000,
+      ),
+      null,
+    );
   });
 });

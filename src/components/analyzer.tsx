@@ -10,7 +10,8 @@ import { Button } from "@/components/ui/button";
 import { analyzeFile, CancelledError, compareAnalyses, scanExcerpt } from "@/lib/audio/analyze";
 import { analysisWithRefined, rankedIds } from "@/lib/audio/rank";
 import type { Ranking } from "@/lib/audio/rank";
-import { alignGroup, refineAnalyses } from "@/lib/audio/refine";
+import { sharedPassageLevels } from "@/lib/audio/align";
+import { alignGroup, pairRefined, refineAnalyses } from "@/lib/audio/refine";
 import type { Refinement } from "@/lib/audio/refine";
 import { makeDemoFiles } from "@/lib/audio/demo";
 import { formatDuration } from "@/lib/audio/format";
@@ -328,7 +329,7 @@ export function Analyzer() {
           .filter(([, m]) => m.status !== "same")
           .map(([fid]) => fid),
       );
-      return rankedIds(readyFiles, refinement?.refined, outsiders, true);
+      return rankedIds(readyFiles, refinement?.refined, outsiders, true, refinement?.pairs);
     },
     [readySig, refinement, alignment], // eslint-disable-line react-hooks/exhaustive-deps
   );
@@ -360,6 +361,11 @@ export function Analyzer() {
         return a ? analysisWithRefined(a, refinement?.refined[a.id]) : null;
       }),
     [readySig, refinement, slots], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const baseFiles: (Analysis | null)[] = useMemo(
+    () => SLOT_KEYS.map((id) => analysisOf(slots[id])),
+    [readySig, slots], // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   // ---- focused pair -------------------------------------------------------------
@@ -401,9 +407,10 @@ export function Analyzer() {
   // File C). Same rules as the leaderboard's pairwise table, so they agree.
   const pairDisplay = useMemo(() => {
     if (!pairAnalyses) return null;
+    const [ra, rb] = pairRefined(refinement, pairAnalyses.a.id, pairAnalyses.b.id);
     return {
-      a: analysisWithRefined(pairAnalyses.a, refinement?.refined[pairAnalyses.a.id], true),
-      b: analysisWithRefined(pairAnalyses.b, refinement?.refined[pairAnalyses.b.id], true),
+      a: analysisWithRefined(pairAnalyses.a, ra, true),
+      b: analysisWithRefined(pairAnalyses.b, rb, true),
     };
   }, [pairAnalyses, refinement]);
 
@@ -780,19 +787,34 @@ export function Analyzer() {
       const otherId = playingEl?.dataset.slot as SlotId | undefined;
       const targetAnalysis = analysesRef.current[target] ?? null;
       const otherAnalysis = otherId ? (analysesRef.current[otherId] ?? null) : null;
-      const rmsT = targetAnalysis?.rmsDb ?? pair.a.rmsDb;
-      const rmsO =
-        otherAnalysis?.rmsDb ?? (targetAnalysis?.id === pair.a.id ? pair.b.rmsDb : pair.a.rmsDb);
-      const diffDb = rmsO - rmsT;
+      // Gains are set against the target's partner in the selected pair, not
+      // whatever happens to be playing: picking C/D while A plays must level
+      // C against D. The outgoing track only fades from its current level.
+      // Levels come from the passage both copies share, not the whole file,
+      // so an extra quiet intro or outro in one copy can't skew the match.
+      const tA = targetAnalysis ?? pair.a;
+      const partner =
+        tA.id === pair.a.id ? pair.b : tA.id === pair.b.id ? pair.a : (otherAnalysis ?? pair.a);
+      const partnerSlot = SLOT_KEYS.find((id) => analysesRef.current[id]?.id === partner.id);
+      const levels = sharedPassageLevels(tA, offsetOf(tA.id), partner, offsetOf(partner.id));
+      const diffDb = levels.b - levels.a;
       const ratio = Math.max(0.05, Math.min(1, Math.pow(10, -Math.abs(diffDb) / 20)));
       const targetIsLouder = diffDb <= 0;
       matchRef.current = {
         ...matchRef.current,
         [target]: targetIsLouder ? ratio : 1,
-        ...(otherId ? { [otherId]: targetIsLouder ? 1 : ratio } : {}),
+        ...(partnerSlot && partnerSlot !== target
+          ? { [partnerSlot]: targetIsLouder ? 1 : ratio }
+          : {}),
       };
       const targetVolume = Math.min(1, Math.max(0, volume * (targetIsLouder ? ratio : 1)));
-      const otherVolume = Math.min(1, Math.max(0, volume * (targetIsLouder ? 1 : ratio)));
+      const partnerVolume = Math.min(1, Math.max(0, volume * (targetIsLouder ? 1 : ratio)));
+      const otherVolume =
+        otherId && otherId === partnerSlot
+          ? partnerVolume
+          : playingEl && !playingEl.paused
+            ? playingEl.volume
+            : partnerVolume;
       // The target may still be fading out from a switch this one supersedes
       // (switching back within the fade, or within the 600 ms backstop while
       // rAF is frozen on a locked screen). Cancel that fade now. its rAF
@@ -1204,6 +1226,14 @@ export function Analyzer() {
             onSwap={swapPair}
             volume={volume}
             onVolumeChange={handleVolumeChange}
+            levelsShared={
+              sharedPassageLevels(
+                pairAnalyses.a,
+                alignment?.offsetById[pairAnalyses.a.id] ?? 0,
+                pairAnalyses.b,
+                alignment?.offsetById[pairAnalyses.b.id] ?? 0,
+              ).shared
+            }
           />
         ) : null}
 
@@ -1269,6 +1299,12 @@ export function Analyzer() {
             refinement={refinement}
             onPairStart={(idA, idB) => {
               setFocusPair([idA, idB]);
+              // pairRef is reassigned on render; abSwitch runs before that
+              // render, so point it at the chosen pair now or the first
+              // switch uses the previous pair's loop anchor and levels.
+              const fa = readyFiles.find((f) => f.id === idA);
+              const fb = readyFiles.find((f) => f.id === idB);
+              if (fa && fb) pairRef.current = { a: fa, b: fb };
               const sa = slotOfId[idA];
               if (sa) abSwitch(sa);
             }}
@@ -1279,6 +1315,7 @@ export function Analyzer() {
         {!blindHidden && (
           <SpectrumPlot
             files={displayFiles}
+            baseFiles={baseFiles}
             winnerSlot={
               comparison && comparison.winner !== "tie" && focusPair
                 ? (slotOfId[comparison.winner === "a" ? focusPair[0] : focusPair[1]] ?? null)

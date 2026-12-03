@@ -30,12 +30,7 @@ import {
 import { SlotBadge } from "@/components/file-slot";
 import { SLOT_LABELS } from "@/components/slot-labels";
 import { limitLabel, QUALITY_LABEL, ROLLOFF_LABEL } from "@/lib/audio/analyze";
-import {
-  channelLabel,
-  formatBytes,
-  formatDuration,
-  formatHz,
-} from "@/lib/audio/format";
+import { channelLabel, formatBytes, formatDuration, formatHz } from "@/lib/audio/format";
 import type { Analysis, Comparison, ScoreParts, SlotId } from "@/lib/audio/types";
 import { cn } from "@/lib/utils";
 
@@ -56,6 +51,7 @@ export function Verdict({
   onSwap,
   volume,
   onVolumeChange,
+  levelsShared = true,
 }: {
   comparison: Comparison;
   a: Analysis;
@@ -72,6 +68,8 @@ export function Verdict({
   onSwap: () => void;
   volume: number;
   onVolumeChange: (v: number) => void;
+  /** False when A/B levels fall back to whole-file RMS (too little shared audio). */
+  levelsShared?: boolean;
 }) {
   const [equivalence, setEquivalence] = useState<EquivalenceResult | null>(null);
   const decided = comparison.winner !== "tie";
@@ -200,7 +198,10 @@ export function Verdict({
         </div>
       </div>
       <p className="relative mt-2 text-xs text-faint">
-        Aligned position and matched RMS level. Press{" "}
+        {levelsShared
+          ? "Aligned position, with RMS level matched over the passage both copies share."
+          : "Aligned position. Too little shared audio to match levels on the same passage, so whole-file RMS is used; an intro or outro in one copy can skew it."}{" "}
+        Press{" "}
         <kbd className="rounded border border-border bg-bg-subtle px-1 py-px font-mono text-[10px] text-muted">
           {slotA.toUpperCase()}
         </kbd>
